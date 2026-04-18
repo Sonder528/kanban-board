@@ -1,5 +1,5 @@
-import type { BoardType, CardType } from "@/types/board";
-import { useState, useEffect } from "react";
+import type { BoardType, CardType, ColumnType } from "@/types/board";
+import { useState, useEffect, useCallback } from "react";
 import { DragDropContext, DropResult } from "@hello-pangea/dnd";
 import { Button, useDisclosure } from "@heroui/react";
 import { Trash2 } from "lucide-react";
@@ -8,6 +8,29 @@ import LoadingOverlay from "./components/LoadingOverlay";
 import { loadBoard, saveBoard } from "@/utils/storage";
 import { defaultBoard } from "@/data/defaultBoard";
 import ConfirmationModal from "@/components/ConfirmationModal";
+
+function deepCloneBoard(board: BoardType): BoardType {
+  return {
+    ...board,
+    columns: board.columns.map(col => ({
+      ...col,
+      cards: col.cards.map(card => ({ ...card })),
+    })),
+  };
+}
+
+function updateColumnInBoard(
+  board: BoardType,
+  columnId: string,
+  updater: (col: ColumnType) => ColumnType
+): BoardType {
+  return {
+    ...board,
+    columns: board.columns.map(col =>
+      col.id === columnId ? updater(col) : col
+    ),
+  };
+}
 
 /**
  * KanbanBoardContainer component that manages the state and interactions of the Kanban board
@@ -24,87 +47,117 @@ export default function KanbanBoardContainer() {
     setBoard(saved ?? defaultBoard);
   }, []);
 
+  const persistBoard = useCallback((newBoard: BoardType) => {
+    setBoard(newBoard);
+    saveBoard(newBoard);
+  }, []);
+
   const makeId = () => crypto.randomUUID();
 
   const handleClearBoard = () => {
     if (!board) return;
-    const updated = { ...board };
-
-    updated.columns = updated.columns.map(col => ({
-      ...col,
-      cards: [],
-    }));
-    setBoard(updated);
-    saveBoard(updated);
+    const updated: BoardType = {
+      ...board,
+      columns: board.columns.map(col => ({
+        ...col,
+        cards: [],
+      })),
+    };
+    persistBoard(updated);
   };
 
   const handleAddCard = (columnId: string, title: string) => {
     if (!board) return;
-    const updated = { ...board };
-    const col = updated.columns.find(c => c.id === columnId);
+    const col = board.columns.find(c => c.id === columnId);
+    if (!col) return;
 
-    if (col) {
-      const newCard: CardType = {
-        id: makeId(),
-        columnId,
-        title,
-        position: col.cards.length,
-      };
+    const newCard: CardType = {
+      id: makeId(),
+      columnId,
+      title,
+      position: col.cards.length,
+    };
 
-      col.cards = [...col.cards, newCard];
-    }
-    setBoard(updated);
-    saveBoard(updated);
+    const updated = updateColumnInBoard(board, columnId, existingCol => ({
+      ...existingCol,
+      cards: [...existingCol.cards, newCard],
+    }));
+
+    persistBoard(updated);
   };
 
   const handleDeleteCard = (columnId: string, cardId: string) => {
     if (!board) return;
-    const updated = { ...board };
-    const col = updated.columns.find(c => c.id === columnId);
 
-    if (col) {
-      col.cards = col.cards.filter(c => c.id !== cardId).map((c, i) => ({ ...c, position: i }));
-    }
-    setBoard(updated);
-    saveBoard(updated);
+    const updated = updateColumnInBoard(board, columnId, existingCol => ({
+      ...existingCol,
+      cards: existingCol.cards
+        .filter(c => c.id !== cardId)
+        .map((c, i) => ({ ...c, position: i })),
+    }));
+
+    persistBoard(updated);
   };
 
   const handleEditCard = (columnId: string, cardId: string, title: string) => {
     if (!board) return;
-    const updated = { ...board };
-    const col = updated.columns.find(c => c.id === columnId);
 
-    if (col) {
-      const card = col.cards.find(c => c.id === cardId);
+    const updated = updateColumnInBoard(board, columnId, existingCol => ({
+      ...existingCol,
+      cards: existingCol.cards.map(c =>
+        c.id === cardId ? { ...c, title } : c
+      ),
+    }));
 
-      if (card) {
-        card.title = title;
-      }
-    }
-    setBoard(updated);
-    saveBoard(updated);
+    persistBoard(updated);
   };
 
   const onDragEnd = (result: DropResult) => {
     if (!result.destination || !board) return;
-    const updated = { ...board };
     const { source, destination } = result;
 
-    // Only card moves within/between columns
-    const srcCol = updated.columns.find(c => c.id === source.droppableId)!;
-    const dstCol = updated.columns.find(c => c.id === destination.droppableId)!;
-    const [moved] = srcCol.cards.splice(source.index, 1);
+    const srcColId = source.droppableId;
+    const dstColId = destination.droppableId;
+    const srcIndex = source.index;
+    const dstIndex = destination.index;
 
-    dstCol.cards.splice(destination.index, 0, moved);
-    srcCol.cards = srcCol.cards.map((c, i) => ({ ...c, position: i }));
-    dstCol.cards = dstCol.cards.map((c, i) => ({
-      ...c,
-      position: i,
-      columnId: dstCol.id,
-    }));
+    if (srcColId === dstColId && srcIndex === dstIndex) return;
 
-    setBoard(updated);
-    saveBoard(updated);
+    const srcCol = board.columns.find(c => c.id === srcColId);
+    const dstCol = board.columns.find(c => c.id === dstColId);
+    if (!srcCol || !dstCol) return;
+
+    const movedCard = srcCol.cards[srcIndex];
+    if (!movedCard) return;
+
+    let updated = { ...board };
+
+    if (srcColId === dstColId) {
+      const newCards = [...srcCol.cards];
+      newCards.splice(srcIndex, 1);
+      newCards.splice(dstIndex, 0, movedCard);
+
+      updated = updateColumnInBoard(updated, srcColId, existingCol => ({
+        ...existingCol,
+        cards: newCards.map((c, i) => ({ ...c, position: i })),
+      }));
+    } else {
+      const newSrcCards = srcCol.cards.filter((_, i) => i !== srcIndex);
+      const newDstCards = [...dstCol.cards];
+      newDstCards.splice(dstIndex, 0, { ...movedCard, columnId: dstColId });
+
+      updated = updateColumnInBoard(updated, srcColId, existingCol => ({
+        ...existingCol,
+        cards: newSrcCards.map((c, i) => ({ ...c, position: i })),
+      }));
+
+      updated = updateColumnInBoard(updated, dstColId, existingCol => ({
+        ...existingCol,
+        cards: newDstCards.map((c, i) => ({ ...c, position: i })),
+      }));
+    }
+
+    persistBoard(updated);
   };
 
   if (!board) return <LoadingOverlay />;
